@@ -2,8 +2,15 @@ name: Breaking News Scan
 
 on:
   schedule:
-    - cron: "*/15 8-20 * * 1-5"
-  workflow_dispatch: {}
+    # Every 5 min. 8-21 UTC covers 4am-4pm ET in both EST and EDT;
+    # in_trading_window() trims to the exact window in New York time.
+    - cron: "*/5 8-21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log alerts instead of sending to Telegram (no cache writes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,9 +37,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python catalyst_news.py scan
 
       - name: Save seen-headlines cache
+        if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "catalyst-bot"
           git config user.email "bot@users.noreply.github.com"

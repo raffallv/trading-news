@@ -22,6 +22,7 @@ import requests
 import xml.etree.ElementTree as ET
 from io import StringIO
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from collections import defaultdict
 
 # ---------------- CONFIG ----------------
@@ -78,7 +79,32 @@ CATALYST_PATTERNS = [
     (r"\bcrl|complete response letter|fda reject", 7, "FDA REJECT (warn)"),
     (r"\b(halt(ed)?|investigation|sec charges|fraud|delist)", 6, "RED FLAG (warn)"),
     (r"\bbankrupt|chapter 11\b", 6, "BANKRUPTCY (warn)"),
+    # Added for the news-scanner upgrade (small-cap press-release language)
+    (r"\bdefinitive (merger |acquisition )?agreement\b", 9, "DEFINITIVE AGMT"),
+    (r"\bletter of intent|\bloi\b", 6, "LOI"),
+    (r"\bfast track|orphan drug|rare pediatric", 7, "FDA DESIGNATION"),
+    (r"\bpdufa\b", 6, "PDUFA"),
+    (r"\b(department of defense|dod|u\.s\. army|u\.s\. navy|air force|nasa)\b.{0,60}(contract|award|order)", 8, "GOV CONTRACT"),
+    (r"\bstrategic alternatives\b", 6, "STRATEGIC ALTS"),
+    (r"\b(bitcoin|crypto|digital asset|ethereum|solana).{0,40}treasury\b", 7, "CRYPTO TREASURY"),
+    (r"\bregained compliance\b", 5, "COMPLIANCE OK"),
+    (r"\b(reverse (stock )?split|share consolidation|share combination)\b", 6, "REVERSE SPLIT (warn)"),
+    (r"\b(registered direct|securities purchase agreement|at-the-market|atm program|private placement)\b", 6, "CAPITAL RAISE (warn)"),
+    (r"\b(nasdaq|nyse).{0,30}(deficiency|non-compliance|delisting notice)", 5, "LISTING NOTICE (warn)"),
 ]
+
+# ---- News-scanner filter (mirrors the gap-scan criteria) ----
+ZONE_PRICE_MIN, ZONE_PRICE_MAX = 1.0, 20.0
+ZONE_FLOAT_MAX = 30_000_000
+ZONE_MIN_SCORE = 7          # in-zone tickers alert at a lower bar
+ANY_PRICE_MIN_SCORE = 10    # out-of-zone tickers need a major catalyst
+ANY_PRICE_MAX_CAP = 10e9    # ...and a cap under $10B unless already moving
+MOVING_CHANGE_PCT = 10.0    # 🔥 tag when already moving
+MOVING_RVOL = 3.0
+LISTED_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSE ARCA", "NYSE AMERICAN"}
+SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "RafalLuxeEstates raffallv@users.noreply.github.com")
+DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+SEC_HEADERS = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
 
 TICKER_BLACKLIST = {
     "A", "I", "AT", "ON", "IT", "BE", "GO", "SO", "UP", "US", "AM", "PM", "CEO", "CFO",
@@ -100,6 +126,9 @@ def score_headline(text):
 
 # ---------------- TELEGRAM ----------------
 def send_telegram(msg):
+    if DRY_RUN:
+        log.info("[DRY_RUN] would send:\n%s", msg)
+        return True
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.error("Telegram credentials missing")
         return False
@@ -239,12 +268,245 @@ def extract_tickers(text, related=""):
             tickers.add(t)
     for m in re.findall(r"\((?:NASDAQ|NYSE|AMEX|OTC)[:\s]+([A-Z]{1,5})\)", text, re.I):
         tickers.add(m.upper())
+    # Press-release style: "(Nasdaq: ABCD)", "NYSE American: XYZ", "NASDAQ CM: ABCD".
+    # Exchange name is case-insensitive; the ticker itself must be uppercase.
+    for m in re.findall(r"(?i:\b(?:nasdaq|nyse(?: american| arca| mkt)?|amex))"
+                        r"(?:\s*(?:CM|GM|GS))?\s*:\s*\"?([A-Z]{1,5})\b", text):
+        if m not in TICKER_BLACKLIST:
+            tickers.add(m)
     return tickers
+
+
+# ---------------- PRESS WIRES + SEC (news-scanner upgrade) ----------------
+# Small caps announce on these wires first; Yahoo/Finnhub general feeds lag
+# or skip them entirely.
+WIRE_FEEDS = [
+    # GlobeNewswire blocks GitHub-hosted runners (HTTP 403) — not included.
+    ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss"),
+    ("Business Wire", "https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFtRWA=="),
+]
+WIRE_HEADERS = dict(UA, **{
+    "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+})
+
+
+def _strip_tags(s):
+    return html.unescape(re.sub(r"<[^>]+>", " ", s or "")).strip()
+
+
+def parse_rss(content, source):
+    items = []
+    root = ET.fromstring(content)
+    for item in root.iter("item"):
+        title = _strip_tags(item.findtext("title"))
+        if not title:
+            continue
+        desc = _strip_tags(item.findtext("description"))[:600]
+        cats = " ".join((c.text or "") for c in item.findall("category"))
+        items.append({
+            "title": title,
+            "link": (item.findtext("link") or "").strip(),
+            "source": source,
+            # extra text used only for ticker extraction, never for scoring
+            "ticker_text": desc + " " + cats,
+        })
+    return items
+
+
+def get_wire_news():
+    items = []
+    for name, url in WIRE_FEEDS:
+        try:
+            r = requests.get(url, headers=WIRE_HEADERS, timeout=15)
+            if r.status_code == 200:
+                got = parse_rss(r.content, name)
+                items.extend(got)
+                log.info("%s: %d items", name, len(got))
+            else:
+                log.warning("%s RSS HTTP %s", name, r.status_code)
+        except Exception as e:
+            log.warning("%s RSS failed: %s", name, e)
+    return items
+
+
+# 8-K item codes worth flagging. Points stack with keyword scoring.
+SEC_8K_ITEMS = {
+    "1.01": (7, "MATERIAL AGREEMENT"),
+    "2.01": (9, "ACQUISITION CLOSED"),
+    "1.03": (6, "BANKRUPTCY (warn)"),
+    "3.01": (5, "LISTING NOTICE (warn)"),
+    "3.02": (6, "UNREGISTERED SALE (warn)"),
+}
+SEC_FORMS = [("8-K", 0, None), ("6-K", 5, "6-K FILED"), ("424B", 7, "OFFERING FILED (warn)")]
+_cik_map = None
+
+
+def get_cik_ticker_map():
+    global _cik_map
+    if _cik_map is not None:
+        return _cik_map
+    _cik_map = {}
+    try:
+        r = requests.get("https://www.sec.gov/files/company_tickers.json",
+                         headers=SEC_HEADERS, timeout=20)
+        if r.status_code == 200:
+            for row in r.json().values():
+                _cik_map.setdefault(int(row["cik_str"]), row["ticker"].upper())
+        else:
+            log.warning("SEC ticker map HTTP %s (set SEC_USER_AGENT with a contact email if 403)", r.status_code)
+    except Exception as e:
+        log.warning("SEC ticker map failed: %s", e)
+    return _cik_map
+
+
+def parse_sec_atom(content, form, cik_map):
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    base_pts, base_label = next(((p, l) for f, p, l in SEC_FORMS if f == form), (0, None))
+    items = []
+    root = ET.fromstring(content)
+    for entry in root.findall("a:entry", ns):
+        title = (entry.findtext("a:title", default="", namespaces=ns) or "").strip()
+        m = re.search(r"\((\d{6,10})\)", title)
+        ticker = cik_map.get(int(m.group(1))) if m else None
+        if not ticker:
+            continue
+        summary = _strip_tags(entry.findtext("a:summary", default="", namespaces=ns))
+        link_el = entry.find("a:link", ns)
+        pts, labels = (base_pts, [base_label]) if base_label else (0, [])
+        for code, (p, label) in SEC_8K_ITEMS.items():
+            if re.search(r"Item\s*" + re.escape(code) + r"\b", summary):
+                pts += p
+                labels.append(label)
+        company = re.sub(r"^\S+\s*-\s*", "", title).split("(")[0].strip()
+        items.append({
+            "title": "SEC " + form + ": " + company,
+            "link": link_el.get("href") if link_el is not None else "",
+            "source": "SEC EDGAR",
+            "tickers": {ticker},
+            "sec_points": pts,
+            "sec_labels": labels,
+        })
+    return items
+
+
+def get_sec_filings():
+    cik_map = get_cik_ticker_map()
+    if not cik_map:
+        return []
+    items = []
+    for form, _, _ in SEC_FORMS:
+        url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=" + form
+               + "&company=&dateb=&owner=include&start=0&count=60&output=atom")
+        try:
+            r = requests.get(url, headers=SEC_HEADERS, timeout=20)
+            if r.status_code == 200:
+                got = parse_sec_atom(r.content, form, cik_map)
+                items.extend(got)
+                log.info("SEC %s: %d filings with tickers", form, len(got))
+            else:
+                log.warning("SEC %s feed HTTP %s", form, r.status_code)
+        except Exception as e:
+            log.warning("SEC %s feed failed: %s", form, e)
+    return items
+
+
+# ---------------- TICKER ENRICHMENT (TradingView scanner) ----------------
+TV_COLUMNS = ["name", "exchange", "close", "change", "premarket_change",
+              "relative_volume_10d_calc", "volume", "float_shares_outstanding",
+              "market_cap_basic"]
+
+
+def get_tv_snapshot(tickers):
+    """Price/float/RVOL for listed US tickers. Falls back to Finnhub quote
+    (price + % only) if the TradingView scanner is unreachable."""
+    out = {}
+    tickers = sorted(tickers)
+    if not tickers:
+        return out
+    try:
+        r = requests.post("https://scanner.tradingview.com/america/scan", json={
+            "filter": [{"left": "name", "operation": "in_range", "right": tickers}],
+            "markets": ["america"],
+            "columns": TV_COLUMNS,
+            "range": [0, 500],
+        }, headers=UA, timeout=20)
+        if r.status_code == 200:
+            for row in r.json().get("data", []):
+                d = dict(zip(TV_COLUMNS, row.get("d", [])))
+                sym, exch = d.get("name"), (d.get("exchange") or "").upper()
+                if not sym:
+                    continue
+                prev = out.get(sym)
+                # Prefer the primary listed exchange over OTC/duplicate rows
+                if prev is None or (exch in LISTED_EXCHANGES and prev["exchange"] not in LISTED_EXCHANGES):
+                    d["exchange"] = exch
+                    out[sym] = d
+            return out
+        log.warning("TradingView scanner HTTP %s", r.status_code)
+    except Exception as e:
+        log.warning("TradingView scanner failed: %s", e)
+    for t in tickers[:30]:
+        q = get_finnhub_quote(t)
+        if q and q.get("price"):
+            out[t] = {"name": t, "exchange": "", "close": q["price"], "change": q.get("pct")}
+    return out
+
+
+def classify(score, snap):
+    """Return (should_alert, in_zone, moving, effective_score)."""
+    if not snap:
+        return score >= ANY_PRICE_MIN_SCORE, False, False, score
+    exch = snap.get("exchange") or ""
+    if exch and exch not in LISTED_EXCHANGES:
+        return False, False, False, score  # OTC / not a listed US stock
+    price = snap.get("close") or 0
+    flt = snap.get("float_shares_outstanding")
+    in_zone = ZONE_PRICE_MIN <= price <= ZONE_PRICE_MAX and (flt is None or flt <= ZONE_FLOAT_MAX)
+    moving = ((snap.get("change") or 0) >= MOVING_CHANGE_PCT
+              or (snap.get("premarket_change") or 0) >= MOVING_CHANGE_PCT
+              or (snap.get("relative_volume_10d_calc") or 0) >= MOVING_RVOL)
+    eff = score + (3 if in_zone and moving else 0)
+    cap = snap.get("market_cap_basic")
+    # Out of zone: a major catalyst only matters if the stock can actually
+    # move on it (inside the $10B cap ceiling) or is already moving.
+    big_ok = score >= ANY_PRICE_MIN_SCORE and (moving or cap is None or cap <= ANY_PRICE_MAX_CAP)
+    alert = (in_zone and eff >= ZONE_MIN_SCORE) or big_ok
+    return alert, in_zone, moving, eff
+
+
+def _fmt_shares(n):
+    if n is None:
+        return "n/a"
+    return "%.1fB" % (n / 1e9) if n >= 1e9 else "%.1fM" % (n / 1e6)
+
+
+def format_news_alert(item, labels, ticker, snap, in_zone, moving):
+    warn_only = labels and all("(warn)" in l for l in labels)
+    head = "⚠️ <b>RISK / DILUTION</b>" if warn_only else "🚨 <b>BREAKING</b>"
+    tag = (" 🔥 MOVING" if moving else "") + ("" if in_zone else " · outside $1-20/low-float zone")
+    lines = [head + " — $" + html.escape(ticker) + tag, " · ".join(labels)]
+    if snap and snap.get("close"):
+        stats = "$" + format(snap["close"], ".2f")
+        if snap.get("change") is not None:
+            stats += " " + format(snap["change"], "+.1f") + "%"
+        if snap.get("premarket_change"):
+            stats += " (PM " + format(snap["premarket_change"], "+.1f") + "%)"
+        if snap.get("relative_volume_10d_calc") is not None:
+            stats += " · RVOL " + format(snap["relative_volume_10d_calc"], ".1f") + "x"
+        if "float_shares_outstanding" in snap:
+            stats += " · Float " + _fmt_shares(snap.get("float_shares_outstanding"))
+        if "market_cap_basic" in snap:
+            stats += " · Cap " + _fmt_shares(snap.get("market_cap_basic"))
+        lines.append(stats)
+    lines.append(html.escape(item["title"][:200]))
+    lines.append(item.get("source", "") + " · " + item.get("link", ""))
+    return "\n".join(lines)
 
 
 # ---------------- BRIEF MODE ----------------
 def run_brief():
-    now_et = datetime.now(timezone(timedelta(hours=-4)))
+    now_et = datetime.now(ZoneInfo("America/New_York"))
     is_sunday = now_et.weekday() == 6
     log.info("Building brief...")
 
@@ -310,7 +572,9 @@ def run_brief():
 
 # ---------------- SCAN MODE ----------------
 def current_et():
-    return datetime.now(timezone(timedelta(hours=-4)))
+    # Real New York time (handles EST/EDT) — the old fixed UTC-4 offset ran
+    # the window an hour early all winter, cutting off the last market hour.
+    return datetime.now(ZoneInfo("America/New_York"))
 
 
 def in_trading_window():
@@ -341,30 +605,85 @@ def scan_once():
         log.info("Outside market window — skipping scan")
         return
 
-    seen = load_seen()
-    first_run = len(seen) == 0
+    # Ordered dict so truncation drops the OLDEST keys (the old set-slice
+    # dropped random ones, which could re-alert headlines still in a feed).
     try:
-        news = get_finnhub_general_news() + get_yahoo_rss()
-        alerts = []
+        with open(SEEN_FILE) as f:
+            seen = dict.fromkeys(json.load(f))
+    except Exception:
+        seen = {}
+    first_run = len(seen) == 0
+    today_key = current_et().strftime("%Y-%m-%d")
+    try:
+        legacy = get_finnhub_general_news() + get_yahoo_rss()
+        for it in legacy:
+            it.setdefault("source", "Yahoo")
+            it["feed"] = "legacy"
+        wires = get_wire_news()
+        for it in wires:
+            it["feed"] = it["source"]
+        sec = get_sec_filings()
+        for it in sec:
+            it["feed"] = "SEC"
+        news = legacy + wires + sec
+
+        # A feed seen for the first time is seeded silently, so adding a new
+        # source doesn't flood Telegram with its whole backlog.
+        new_feeds = {it["feed"] for it in news if "__seeded__:" + it["feed"] not in seen}
+
+        candidates = []
         for item in news:
-            key = item["title"][:120]
+            key = item["title"][:120] + ("|" + item["link"] if item["feed"] == "SEC" else "")
             if key in seen:
                 continue
-            seen.add(key)
-            if first_run:
+            seen[key] = None
+            # Dry runs evaluate everything so you can see what WOULD alert.
+            if (first_run or item["feed"] in new_feeds) and not DRY_RUN:
                 continue
             s, labels = score_headline(item["title"])
-            if s >= MIN_BREAKING_SCORE:
-                tickers = extract_tickers(item["title"], item.get("related", ""))
-                tick_str = " ".join("$" + t for t in sorted(tickers)) or "—"
-                alerts.append(
-                    "🚨 <b>BREAKING</b> (" + " · ".join(labels) + ")\n"
-                    + tick_str + "\n" + item["title"][:200] + "\n" + item.get("link", "")
-                )
-        for a in alerts[:5]:
-            send_telegram(a)
-        log.info("Scan done: %d alerts", len(alerts))
-        save_seen(seen)
+            if item.get("sec_points"):
+                s += item["sec_points"]
+                labels = item["sec_labels"] + labels
+            if s <= 0:
+                continue
+            tickers = item.get("tickers") or extract_tickers(
+                item["title"] + " " + item.get("ticker_text", ""), item.get("related", ""))
+            candidates.append((item, s, labels, tickers))
+
+        snaps = get_tv_snapshot({t for _, _, _, ts in candidates for t in ts})
+
+        alerts = []
+        for item, s, labels, tickers in candidates:
+            if not tickers:
+                # No ticker: keep the original rule for the legacy feeds only.
+                # Wires are full of private-company deals with no stock to trade.
+                if item["feed"] == "legacy" and s >= MIN_BREAKING_SCORE:
+                    alerts.append((s, None, "🚨 <b>BREAKING</b> (" + " · ".join(labels) + ")\n—\n"
+                                   + html.escape(item["title"][:200]) + "\n" + item.get("link", "")))
+                continue
+            for t in sorted(tickers):
+                snap = snaps.get(t)
+                ok, in_zone, moving, eff = classify(s, snap)
+                if not ok:
+                    continue
+                # One alert per ticker+catalyst per day across all sources
+                dedup = "T|" + t + "|" + today_key + "|" + ",".join(sorted(labels))
+                if dedup in seen:
+                    continue
+                seen[dedup] = None
+                alerts.append((eff, t, format_news_alert(item, labels, t, snap, in_zone, moving)))
+
+        alerts.sort(key=lambda a: a[0], reverse=True)
+        sent = sum(1 for _, _, msg in alerts[:8] if send_telegram(msg))
+        log.info("Scan done: %d items, %d candidates, %d alerts, %d sent (new feeds seeded: %s)",
+                 len(news), len(candidates), len(alerts), sent, ", ".join(sorted(new_feeds)) or "none")
+
+        for f in {it["feed"] for it in news}:
+            seen.pop("__seeded__:" + f, None)
+            seen["__seeded__:" + f] = None  # keep markers at the newest end
+        if not DRY_RUN:
+            with open(SEEN_FILE, "w") as f:
+                json.dump(list(seen)[-6000:], f)
     except Exception as e:
         log.error("Scan error: %s", e)
 
