@@ -44,7 +44,7 @@ a new cap filter against that convention.
 ## News scanner (`scan`) — how alerts are decided
 
 Sources: Finnhub general + Yahoo RSS (legacy), press-wire RSS (`WIRE_FEEDS`:
-GlobeNewswire, PR Newswire, Business Wire, ACCESS Newswire) and SEC EDGAR
+PR Newswire, Business Wire; GlobeNewswire 403s GitHub runners) and SEC EDGAR
 current filings (8-K with item codes, 6-K, 424B prospectuses), mapped CIK→ticker
 via `company_tickers.json`. Tickers are enriched in one batch call to the
 public TradingView scanner endpoint (Finnhub quote fallback).
@@ -52,7 +52,7 @@ public TradingView scanner endpoint (Finnhub quote fallback).
 `classify()`: "in zone" = listed US exchange, price $1-$20, float ≤30M.
 In-zone alerts at score ≥7 (+3 bonus if already moving: change/PM ≥10% or
 RVOL ≥3). Anything else needs score ≥10. OTC is dropped. Headlines with no
-ticker keep the original ≥8 rule. Warn-only labels (offerings, reverse
+ticker keep the original ≥8 rule (legacy feeds only; wire/SEC items need a ticker). Warn-only labels (offerings, reverse
 splits, listing notices) are sent as ⚠️ RISK / DILUTION.
 
 Dedup: `seen_news.json` is an ordered list (oldest dropped first, cap 6000)

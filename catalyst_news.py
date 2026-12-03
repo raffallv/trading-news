@@ -101,8 +101,9 @@ ANY_PRICE_MIN_SCORE = 10    # out-of-zone tickers need a major catalyst
 MOVING_CHANGE_PCT = 10.0    # 🔥 tag when already moving
 MOVING_RVOL = 3.0
 LISTED_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSE ARCA", "NYSE AMERICAN"}
-SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "trading-news-bot raffallv@users.noreply.github.com")
+SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "RafalLuxeEstates raffallv@users.noreply.github.com")
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+SEC_HEADERS = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
 
 TICKER_BLACKLIST = {
     "A", "I", "AT", "ON", "IT", "BE", "GO", "SO", "UP", "US", "AM", "PM", "CEO", "CFO",
@@ -279,10 +280,9 @@ def extract_tickers(text, related=""):
 # Small caps announce on these wires first; Yahoo/Finnhub general feeds lag
 # or skip them entirely.
 WIRE_FEEDS = [
-    ("GlobeNewswire", "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies"),
+    # GlobeNewswire blocks GitHub-hosted runners (HTTP 403) — not included.
     ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss"),
     ("Business Wire", "https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFtRWA=="),
-    ("GlobeNewswire US", "https://www.globenewswire.com/RssFeed/country/United%20States/feedTitle/GlobeNewswire%20-%20News%20from%20United%20States"),
 ]
 WIRE_HEADERS = dict(UA, **{
     "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
@@ -348,7 +348,7 @@ def get_cik_ticker_map():
     _cik_map = {}
     try:
         r = requests.get("https://www.sec.gov/files/company_tickers.json",
-                         headers={"User-Agent": SEC_USER_AGENT}, timeout=20)
+                         headers=SEC_HEADERS, timeout=20)
         if r.status_code == 200:
             for row in r.json().values():
                 _cik_map.setdefault(int(row["cik_str"]), row["ticker"].upper())
@@ -398,7 +398,7 @@ def get_sec_filings():
         url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=" + form
                + "&company=&dateb=&owner=include&start=0&count=60&output=atom")
         try:
-            r = requests.get(url, headers={"User-Agent": SEC_USER_AGENT}, timeout=20)
+            r = requests.get(url, headers=SEC_HEADERS, timeout=20)
             if r.status_code == 200:
                 got = parse_sec_atom(r.content, form, cik_map)
                 items.extend(got)
@@ -650,8 +650,9 @@ def scan_once():
         alerts = []
         for item, s, labels, tickers in candidates:
             if not tickers:
-                # Market-wide headline with no ticker: original behaviour
-                if s >= MIN_BREAKING_SCORE:
+                # No ticker: keep the original rule for the legacy feeds only.
+                # Wires are full of private-company deals with no stock to trade.
+                if item["feed"] == "legacy" and s >= MIN_BREAKING_SCORE:
                     alerts.append((s, None, "🚨 <b>BREAKING</b> (" + " · ".join(labels) + ")\n—\n"
                                    + html.escape(item["title"][:200]) + "\n" + item.get("link", "")))
                 continue

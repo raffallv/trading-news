@@ -42,6 +42,7 @@ jobs:
         run: python catalyst_news.py scan
 
       - name: Save seen-headlines cache
+        if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "catalyst-bot"
           git config user.email "bot@users.noreply.github.com"
