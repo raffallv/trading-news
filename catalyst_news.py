@@ -102,7 +102,8 @@ ANY_PRICE_MAX_CAP = 10e9    # ...and a cap under $10B unless already moving
 MOVING_CHANGE_PCT = 10.0    # 🔥 tag when already moving
 MOVING_RVOL = 3.0
 LISTED_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSE ARCA", "NYSE AMERICAN"}
-SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "RafalLuxeEstates raffallv@users.noreply.github.com")
+# Collapse whitespace/newlines (a secret pasted on two lines is an invalid header)
+SEC_USER_AGENT = " ".join(os.environ.get("SEC_USER_AGENT", "").split()) or "RafalLuxeEstates raffallv@users.noreply.github.com"
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 SEC_HEADERS = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
 
