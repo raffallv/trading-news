@@ -11,7 +11,7 @@ Tailscale dashboard (different system, different session, not tracked here).
 | Mode | What it does | Workflow | Schedule |
 |---|---|---|---|
 | `brief` | Top-10 catalyst digest from news | `brief.yml` | 5:30am ET weekdays + Sun 6pm ET |
-| `scan` | Keyword-scored breaking news (FDA, M&A, earnings, etc.) | `monitor.yml` | every 15 min, 4am-4pm ET, Mon-Fri |
+| `scan` | Keyword-scored breaking news (FDA, M&A, earnings, offerings, etc.) from Finnhub/Yahoo + press wires + SEC EDGAR, enriched with TradingView price/float/RVOL | `monitor.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
 | `finviz` | "Momentum scanner" Finviz preset (`FINVIZ_FILTER`) | `finviz_scan.yml` | **disabled** (schedule commented out by request — Dashboard Match covers this) |
 | `dashboard` | Finviz screen (`DASHBOARD_FILTER`) → `docs/dashboard.html` + Telegram | `dashboard.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
 | `test-telegram` | Single connectivity ping, logs OK/FAILED + latency | `test_telegram.yml` | manual only |
@@ -40,6 +40,30 @@ a new cap filter against that convention.
 - These two overlap by design and can both fire for the same ticker —
   **confirmed as expected behavior, not a bug** (user chose to keep both
   separate rather than merge/dedup them).
+
+## News scanner (`scan`) — how alerts are decided
+
+Sources: Finnhub general + Yahoo RSS (legacy), press-wire RSS (`WIRE_FEEDS`:
+GlobeNewswire, PR Newswire, Business Wire, ACCESS Newswire) and SEC EDGAR
+current filings (8-K with item codes, 6-K, 424B prospectuses), mapped CIK→ticker
+via `company_tickers.json`. Tickers are enriched in one batch call to the
+public TradingView scanner endpoint (Finnhub quote fallback).
+
+`classify()`: "in zone" = listed US exchange, price $1-$20, float ≤30M.
+In-zone alerts at score ≥7 (+3 bonus if already moving: change/PM ≥10% or
+RVOL ≥3). Anything else needs score ≥10. OTC is dropped. Headlines with no
+ticker keep the original ≥8 rule. Warn-only labels (offerings, reverse
+splits, listing notices) are sent as ⚠️ RISK / DILUTION.
+
+Dedup: `seen_news.json` is an ordered list (oldest dropped first, cap 6000)
+holding headline keys, `T|ticker|date|labels` keys, and `__seeded__:<feed>`
+markers — a feed seen for the first time is seeded silently so adding a
+source never floods Telegram. `DRY_RUN=1` (or the workflow's dry_run
+input) logs alerts instead of sending and skips the cache write.
+
+`current_et()` now uses real America/New_York time (was fixed UTC-4).
+Optional secret `SEC_USER_AGENT` ("Name email") — SEC may 403 requests
+without a contact email.
 
 ## RVOL — do not confuse with Vol÷AvgVol
 
@@ -83,8 +107,6 @@ RVOL number is a bigger deal later in the day than right after the open.
   clears on its own after the bot goes quiet for ~15-20 min. Run
   `test-telegram` once (not repeatedly) to check before assuming a real
   outage.
-- `current_et()` hardcodes UTC-4 — only exactly correct during EDT. Not
-  fixed; out of scope unless asked.
 
 ## GitHub Pages
 
