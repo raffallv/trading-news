@@ -101,7 +101,7 @@ ANY_PRICE_MIN_SCORE = 10    # out-of-zone tickers need a major catalyst
 MOVING_CHANGE_PCT = 10.0    # 🔥 tag when already moving
 MOVING_RVOL = 3.0
 LISTED_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSE ARCA", "NYSE AMERICAN"}
-SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "trading-news-bot github.com/raffallv/trading-news")
+SEC_USER_AGENT = os.environ.get("SEC_USER_AGENT", "trading-news-bot raffallv@users.noreply.github.com")
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 
 TICKER_BLACKLIST = {
@@ -282,8 +282,12 @@ WIRE_FEEDS = [
     ("GlobeNewswire", "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies"),
     ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss"),
     ("Business Wire", "https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFtRWA=="),
-    ("ACCESS Newswire", "https://www.accessnewswire.com/newsroom/api/rss"),
+    ("GlobeNewswire US", "https://www.globenewswire.com/RssFeed/country/United%20States/feedTitle/GlobeNewswire%20-%20News%20from%20United%20States"),
 ]
+WIRE_HEADERS = dict(UA, **{
+    "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+})
 
 
 def _strip_tags(s):
@@ -313,7 +317,7 @@ def get_wire_news():
     items = []
     for name, url in WIRE_FEEDS:
         try:
-            r = requests.get(url, headers=UA, timeout=15)
+            r = requests.get(url, headers=WIRE_HEADERS, timeout=15)
             if r.status_code == 200:
                 got = parse_rss(r.content, name)
                 items.extend(got)
@@ -628,7 +632,8 @@ def scan_once():
             if key in seen:
                 continue
             seen[key] = None
-            if first_run or item["feed"] in new_feeds:
+            # Dry runs evaluate everything so you can see what WOULD alert.
+            if (first_run or item["feed"] in new_feeds) and not DRY_RUN:
                 continue
             s, labels = score_headline(item["title"])
             if item.get("sec_points"):
