@@ -6,7 +6,12 @@ name: Finviz Momentum Screen
 on:
   # schedule:
   #   - cron: "*/15 8-20 * * 1-5"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log alerts instead of sending (no file/cache writes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,10 +37,11 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          FINVIZ_AUTH_TOKEN: ${{ secrets.FINVIZ_AUTH_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python catalyst_news.py finviz
 
       - name: Save seen-tickers cache
+        if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "catalyst-bot"
           git config user.email "bot@users.noreply.github.com"

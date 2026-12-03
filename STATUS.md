@@ -1,4 +1,4 @@
-# System status (as of 2026-08-13, ~6:35pm ET)
+# System status (updated 2026-12-02: screens moved from Finviz to TradingView; news scanner adds wires + SEC)
 
 There are two separate systems. They do not share code, credentials, or a
 session — keep them mentally (and operationally) apart.
@@ -11,12 +11,12 @@ gets touched in this repo without an explicit ask.
 - `catalyst_news.py brief` / `scan` — keyword-scored news catalysts (FDA,
   M&A, earnings, etc.) → Telegram. Runs via `.github/workflows/brief.yml`
   and `monitor.yml`. Original, primary feature. **Active.**
-- `catalyst_news.py finviz` — Finviz Elite "Momentum scanner" preset
+- `catalyst_news.py finviz` — momentum screen on TradingView data (was the Finviz Elite "Momentum scanner" preset)
   (`FINVIZ_FILTER`) → Telegram. **Disabled by request** — its schedule in
   `finviz_scan.yml` is commented out (Dashboard Match covers this need
   now). `workflow_dispatch` still works for a manual run; uncomment the
   cron block to bring the schedule back.
-- `catalyst_news.py dashboard` — Finviz screen (`DASHBOARD_FILTER`, cap
+- `catalyst_news.py dashboard` — TradingView screen (`DASHBOARD_SCREEN`, cap
   $2M-$10B / price $1-$20 / RVOL>3x / avg vol>300K / float 1M-30M /
   change>=15%) → writes `docs/dashboard.html` + Telegram alerts. Runs via
   `dashboard.yml`, every 5 min during premarket/market hours. **Active.**

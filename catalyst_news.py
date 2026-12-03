@@ -2,12 +2,12 @@
 """
 Catalyst News Aggregator -> Telegram
 Sources: Stocktwits (trending), Yahoo Finance RSS, Finnhub (news + quotes),
-         Finviz Elite screener export (momentum scan)
+         press wires, SEC EDGAR, TradingView scanner (screens + enrichment)
 
 Modes:
   python3 catalyst_news.py brief  -> Top-10 catalyst brief
   python3 catalyst_news.py scan   -> Single breaking-news scan (GitHub Actions)
-  python3 catalyst_news.py finviz -> Single Finviz momentum screen (GitHub Actions)
+  python3 catalyst_news.py finviz -> Single momentum screen, TradingView data (GitHub Actions)
 """
 
 import os
@@ -29,7 +29,6 @@ from collections import defaultdict
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "")
 FINNHUB_API_KEY    = os.environ.get("FINNHUB_API_KEY", "")
-FINVIZ_AUTH_TOKEN  = os.environ.get("FINVIZ_AUTH_TOKEN", "")
 
 MONITOR_INTERVAL_SEC = 600
 MONITOR_START_HOUR_ET = 4
@@ -40,16 +39,21 @@ FINVIZ_SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "see
 DASHBOARD_SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_dashboard.json")
 DASHBOARD_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "dashboard.html")
 
-# Momentum screen — mirrors the "Momentum scanner" preset saved in Finviz Elite:
-# $20M-$10B cap, AMEX/NASDAQ/NYSE only, $1-$20 price, RVOL>3x,
-# avg vol>300K, current vol>300K, float 1M-30M, day performance >5%
-FINVIZ_FILTER = "cap_0.02to10,exch_amex|nasd|nyse,sh_avgvol_o300,sh_curvol_o300,sh_float_1to30x,sh_price_1to20,sh_relvol_o3,ta_perf_d5o"
-
-# Dashboard screen: $2M-$10B cap, $1-$20 price, RVOL>3x, avg vol>300K,
-# float 1M-30M, day change >=15%. (cap_0.002to10 = $2M-$10B in Finviz's
-# billions-denominated custom cap filter — cap_10to10000 as typed would
-# mean >$10B, the same unit bug found and fixed in FINVIZ_FILTER above.)
-DASHBOARD_FILTER = "cap_0.002to10,sh_price_o1,sh_price_u20,sh_relvol_o3,sh_avgvol_o300,sh_float_o1,sh_float_u30,ta_change_u15"
+# Screens now run on TradingView's public scanner (Finviz Elite ended
+# 2026-09-15). Same criteria as the old Finviz presets. Market cap/float in
+# raw dollars/shares here — no Finviz "billions" unit trap.
+# Momentum screen (old "Momentum scanner" preset): $20M-$10B cap,
+# AMEX/NASDAQ/NYSE, $1-$20, RVOL>3x, avg vol>300K, cur vol>300K,
+# float 1M-30M, day change >5%.
+MOMENTUM_SCREEN = dict(cap=(20e6, 10e9), price=(1, 20), float_=(1e6, 30e6),
+                       avg_vol=300_000, cur_vol=300_000, rvol=3.0, change=5.0,
+                       label="RVOL>3x, float 1M-30M, day perf >5%")
+# Dashboard screen: $2M-$10B cap, $1-$20, RVOL>3x, avg vol>300K,
+# float 1M-30M, change >=15%.
+DASHBOARD_SCREEN = dict(cap=(2e6, 10e9), price=(1, 20), float_=(1e6, 30e6),
+                        avg_vol=300_000, cur_vol=0, rvol=3.0, change=15.0,
+                        label="cap $2M-$10B, RVOL>3x, float 1M-30M, change>=15%")
+PREMARKET_MIN_VOL = 100_000  # premarket stand-in for the RVOL/volume checks
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("catalyst")
@@ -694,58 +698,82 @@ def scan_once():
         log.error("Scan error: %s", e)
 
 
-# ---------------- FINVIZ MOMENTUM SCREEN ----------------
-# Column names we look for in the export header, in priority order per field.
-# Finviz's own header labels are used instead of hardcoded column IDs so a
-# wrong/renumbered column ID degrades to "n/a" instead of silently mislabeling data.
-FINVIZ_FIELD_ALIASES = {
-    "ticker": ["Ticker"],
-    "price": ["Price"],
-    "change": ["Change"],
-    "volume": ["Volume"],
-    "avg_volume": ["Avg Volume", "Average Volume"],
-    "rel_volume": ["Rel Volume", "Relative Volume"],
-    "float": ["Float", "Shs Float", "Shares Float"],
-    "market_cap": ["Market Cap"],
-}
+# ---------------- MOMENTUM SCREEN (TradingView; mode name "finviz" kept) ----------------
+SCREEN_COLUMNS = ["name", "exchange", "close", "change", "volume",
+                  "average_volume_30d_calc", "relative_volume_10d_calc",
+                  "float_shares_outstanding", "market_cap_basic",
+                  "premarket_close", "premarket_change", "premarket_volume"]
 
 
-def get_finviz_screener(filter_str=None):
-    if not FINVIZ_AUTH_TOKEN:
-        log.error("FINVIZ_AUTH_TOKEN missing — skipping Finviz screen")
-        return []
-    cols = ",".join(str(i) for i in range(71))
-    url = "https://elite.finviz.com/export.ashx"
+def is_premarket():
+    t = current_et()
+    return t.hour < 9 or (t.hour == 9 and t.minute < 30)
+
+
+def get_screener(spec):
+    """Run a screen on TradingView's scanner. Returns rows in the same shape
+    the old Finviz export produced so alert/dashboard formatting is unchanged:
+    price/change/rel_volume strings, volume raw, avg_volume in K, float and
+    market_cap in millions.
+
+    Premarket (before 9:30 ET) uses premarket price/% and premarket volume
+    >=100K in place of RVOL/current volume, since the day's regular-session
+    numbers are still yesterday's."""
+    lo_p, hi_p = spec["price"]
     try:
-        r = requests.get(url, params={
-            "v": "152",
-            "f": filter_str or FINVIZ_FILTER,
-            "c": cols,
-            "auth": FINVIZ_AUTH_TOKEN,
+        r = requests.post("https://scanner.tradingview.com/america/scan", json={
+            "markets": ["america"],
+            "symbols": {"query": {"types": []}},
+            "filter": [
+                {"left": "type", "operation": "equal", "right": "stock"},
+                {"left": "exchange", "operation": "in_range", "right": ["NASDAQ", "NYSE", "AMEX"]},
+                {"left": "market_cap_basic", "operation": "in_range", "right": list(spec["cap"])},
+                {"left": "float_shares_outstanding", "operation": "in_range", "right": list(spec["float_"])},
+                {"left": "average_volume_30d_calc", "operation": "greater", "right": spec["avg_vol"]},
+                # loose price band server-side; exact check below uses PM price when relevant
+                {"left": "close", "operation": "in_range", "right": [lo_p * 0.5, hi_p * 2]},
+            ],
+            "columns": SCREEN_COLUMNS,
+            "sort": {"sortBy": "premarket_change" if is_premarket() else "change", "sortOrder": "desc"},
+            "range": [0, 150],
         }, headers=UA, timeout=20)
         if r.status_code != 200:
-            log.error("Finviz export error %s: %s", r.status_code, r.text[:200])
+            log.error("TradingView screener HTTP %s: %s", r.status_code, r.text[:200])
             return []
-        reader = csv.DictReader(StringIO(r.text))
-        if not reader.fieldnames:
-            log.error("Finviz export returned no columns")
-            return []
-        header_map = {}
-        for field, aliases in FINVIZ_FIELD_ALIASES.items():
-            for alias in aliases:
-                match = next((h for h in reader.fieldnames if h.strip().lower() == alias.lower()), None)
-                if match:
-                    header_map[field] = match
-                    break
-            else:
-                log.warning("Finviz export missing expected column: %s", field)
-        rows = []
-        for row in reader:
-            rows.append({field: row.get(col, "n/a") for field, col in header_map.items()})
-        return rows
+        raw = [dict(zip(SCREEN_COLUMNS, row.get("d", []))) for row in r.json().get("data", [])]
     except Exception as e:
-        log.error("Finviz screener fetch failed: %s", e)
+        log.error("TradingView screener failed: %s", e)
         return []
+
+    pm = is_premarket()
+    rows = []
+    for d in raw:
+        if pm:
+            price = d.get("premarket_close") or d.get("close") or 0
+            chg = d.get("premarket_change") or 0
+            vol = d.get("premarket_volume") or 0
+            if vol < PREMARKET_MIN_VOL:
+                continue
+        else:
+            price = d.get("close") or 0
+            chg = d.get("change") or 0
+            vol = d.get("volume") or 0
+            if (d.get("relative_volume_10d_calc") or 0) < spec["rvol"] or vol < spec["cur_vol"]:
+                continue
+        if not (lo_p <= price <= hi_p) or chg < spec["change"]:
+            continue
+        rows.append({
+            "ticker": d.get("name"),
+            "price": "%.2f" % price,
+            "change": "%+.2f%%" % chg + (" PM" if pm else ""),
+            "rel_volume": "%.2f" % (d.get("relative_volume_10d_calc") or 0),
+            "volume": str(int(vol)),
+            "avg_volume": "%.2f" % ((d.get("average_volume_30d_calc") or 0) / 1000),
+            "float": "%.2f" % ((d.get("float_shares_outstanding") or 0) / 1e6),
+            "market_cap": "%.2f" % ((d.get("market_cap_basic") or 0) / 1e6),
+        })
+    log.info("Screen (%s): %d raw, %d matches", "premarket" if pm else "regular", len(raw), len(rows))
+    return rows
 
 
 def scan_finviz():
@@ -756,7 +784,7 @@ def scan_finviz():
     seen = load_seen(FINVIZ_SEEN_FILE)
     today_key = current_et().strftime("%Y-%m-%d")
     try:
-        rows = get_finviz_screener()
+        rows = get_screener(MOMENTUM_SCREEN)
         sent = 0
         for row in rows[:10]:
             ticker = row.get("ticker")
@@ -854,7 +882,7 @@ tr:hover td{background:#152c4d}
 </style></head>
 <body>
 <h1>Momentum Screener Dashboard</h1>
-<div class="meta">Filter: cap $2M-$10B · price $1-$20 · RVOL&gt;3x · avg vol&gt;300K · float 1M-30M · day change &ge;15%<br>
+<div class="meta">Filter: cap $2M-$10B · price $1-$20 · RVOL&gt;3x · avg vol&gt;300K · float 1M-30M · change &ge;15% (premarket: PM change &ge;15%, PM vol &ge;100K) · data: TradingView<br>
 Last updated: """ + html.escape(generated_at) + """ · refreshes every 5 minutes</div>
 <table>
 <tr><th>Ticker</th><th>Price</th><th>Change</th><th>RVOL</th><th>Volume</th><th>Avg Vol</th><th>Float</th><th>Mkt Cap</th></tr>
@@ -865,14 +893,18 @@ Last updated: """ + html.escape(generated_at) + """ · refreshes every 5 minutes
 
 
 def run_dashboard():
+    if not in_trading_window():
+        log.info("Outside market window — skipping dashboard")
+        return
     seen = load_seen(DASHBOARD_SEEN_FILE)
     today_key = current_et().strftime("%Y-%m-%d")
-    rows = get_finviz_screener(DASHBOARD_FILTER)
+    rows = get_screener(DASHBOARD_SCREEN)
 
     os.makedirs(os.path.dirname(DASHBOARD_HTML_PATH), exist_ok=True)
     generated_at = current_et().strftime("%a %b %d, %Y %I:%M:%S %p ET")
-    with open(DASHBOARD_HTML_PATH, "w") as f:
-        f.write(render_dashboard_html(rows, generated_at))
+    if not DRY_RUN:
+        with open(DASHBOARD_HTML_PATH, "w") as f:
+            f.write(render_dashboard_html(rows, generated_at))
     log.info("Dashboard written: %d rows", len(rows))
 
     sent = 0
@@ -897,7 +929,8 @@ def run_dashboard():
             seen.add(key)
             sent += 1
     log.info("Dashboard scan done: %d matches, %d new alerts", len(rows), sent)
-    save_seen(seen, DASHBOARD_SEEN_FILE)
+    if not DRY_RUN:
+        save_seen(seen, DASHBOARD_SEEN_FILE)
 
 
 def run_monitor():

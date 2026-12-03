@@ -12,8 +12,8 @@ Tailscale dashboard (different system, different session, not tracked here).
 |---|---|---|---|
 | `brief` | Top-10 catalyst digest from news | `brief.yml` | 5:30am ET weekdays + Sun 6pm ET |
 | `scan` | Keyword-scored breaking news (FDA, M&A, earnings, offerings, etc.) from Finnhub/Yahoo + press wires + SEC EDGAR, enriched with TradingView price/float/RVOL | `monitor.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
-| `finviz` | "Momentum scanner" Finviz preset (`FINVIZ_FILTER`) | `finviz_scan.yml` | **disabled** (schedule commented out by request — Dashboard Match covers this) |
-| `dashboard` | Finviz screen (`DASHBOARD_FILTER`) → `docs/dashboard.html` + Telegram | `dashboard.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
+| `finviz` | Momentum screen (`MOMENTUM_SCREEN`, TradingView data; mode name kept) | `finviz_scan.yml` | **disabled** (schedule commented out by request — Dashboard Match covers this) |
+| `dashboard` | TradingView screen (`DASHBOARD_SCREEN`) → `docs/dashboard.html` + Telegram | `dashboard.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
 | `test-telegram` | Single connectivity ping, logs OK/FAILED + latency | `test_telegram.yml` | manual only |
 | `test-alerts` | 2 clearly-fake alerts in real format, no Finviz call, no seen-cache writes | `test_fake_alerts.yml` | manual only |
 
@@ -23,23 +23,23 @@ Tailscale dashboard (different system, different session, not tracked here).
 `in_trading_window()` checks `GITHUB_EVENT_NAME`. Scheduled/cron runs still
 only execute 4am-4pm ET weekdays.
 
-## Filters — READ THIS BEFORE TOUCHING MARKET CAP
+## Screens — TradingView, not Finviz
 
-Finviz's `cap_XtoY` custom market-cap filter is denominated in **billions**,
-not millions. `cap_0.02to10` = $20M-$10B. Writing `cap_10to10000` assuming
-millions actually means **>$10B** (nonsensical) — this exact bug shipped
-twice in this project before being caught via a screenshot of the real
-Finviz UI (market cap inputs explicitly labeled "B"). Always sanity-check
-a new cap filter against that convention.
+Finviz Elite ended 2026-09-15. Both screens now run on TradingView's public
+scanner via `get_screener(spec)`, which returns rows in the old Finviz
+export shape so the alert/dashboard formatters are unchanged. Cap and float
+in the specs are raw dollars/shares (the old Finviz "billions" unit trap no
+longer applies). `FINVIZ_AUTH_TOKEN` is no longer used.
 
-- `FINVIZ_FILTER` (Momentum Screen) — mirrors the user's real saved Finviz
-  Elite preset: cap $20M-$10B, AMEX/NASDAQ/NYSE only, avg vol>300K,
-  current vol>300K, float 1M-30M, price $1-$20, RVOL>3x, day perf >5%.
-- `DASHBOARD_FILTER` — cap $2M-$10B, price $1-$20, RVOL>3x, avg vol>300K,
-  float 1M-30M, day change ≥15%.
-- These two overlap by design and can both fire for the same ticker —
-  **confirmed as expected behavior, not a bug** (user chose to keep both
-  separate rather than merge/dedup them).
+- `MOMENTUM_SCREEN` — cap $20M-$10B, NASDAQ/NYSE/AMEX, $1-$20, RVOL>3x,
+  avg vol (30d) >300K, cur vol >300K, float 1M-30M, change >5%.
+- `DASHBOARD_SCREEN` — cap $2M-$10B, $1-$20, RVOL>3x, avg vol >300K,
+  float 1M-30M, change ≥15%.
+- Premarket (before 9:30 ET): uses premarket price/% change and premarket
+  volume ≥100K instead of RVOL/current volume (regular-session fields still
+  hold yesterday's values then). Change shows a "PM" suffix.
+- The two overlap by design and can both fire for the same ticker —
+  **confirmed as expected behavior, not a bug**.
 
 ## News scanner (`scan`) — how alerts are decided
 
@@ -65,32 +65,18 @@ input) logs alerts instead of sending and skips the cache write.
 Optional secret `SEC_USER_AGENT` ("Name email") — SEC may 403 requests
 without a contact email.
 
-## RVOL — do not confuse with Vol÷AvgVol
+## RVOL
 
-The `RVOL` shown in alerts/dashboard (`row["rel_volume"]`, `catalyst_news.py`)
-is Finviz's own **Rel Volume** export column — pulled directly, never
-computed locally from the `Vol` / `Avg Vol` fields also shown alongside it.
-Those three are independent columns from the same Finviz row, not derived
-from each other.
+RVOL is TradingView's `relative_volume_10d_calc`: today's volume vs the
+10-day average, **not** time-of-day normalized like Finviz's Rel Volume was.
+So early in the session it reads lower than Finviz did for the same stock,
+and the RVOL>3x cut is stricter in the morning. If morning matches look too
+thin, lower `rvol` in the spec rather than "fixing" the number.
 
-`Vol ÷ Avg Vol` (e.g. 2.45M / 2,376.28K ≈ 1.03x) answers "how does
-today's volume-so-far compare to a full normal day." RVOL answers a
-different question: "how does today's volume-so-far compare to what
-*usually trades by this same clock time* on a normal day" (time-of-day
-normalized). Early in the session that time-of-day baseline is a small
-sliver of the full-day average, so RVOL reads much higher than the naive
-Vol/AvgVol ratio — e.g. RVOL 20.62x alongside Vol/AvgVol≈1.03x is
-expected, not a bug or a data error. Don't "fix" RVOL to match
-Vol÷AvgVol if asked to investigate a discrepancy — recompute confirms the
-raw fields are fine; explain the time-of-day-normalization instead.
-
-Rough interpretation scale for this dashboard's tickers (low float
-1M-30M, so extra prone to whipsaw at high RVOL): <1x quiet · 1-2x mildly
-elevated · 2-3x worth a look · 3-5x real catalyst move (the filters'
-`sh_relvol_o3` cutoff) · 5-10x strong, still liquid enough to trade ·
-10x+ extreme, real but wide spreads/possible halts — treat as a spotlight
-on where attention is, not a standalone buy signal, and remember the same
-RVOL number is a bigger deal later in the day than right after the open.
+Rough scale (low float 1M-30M, prone to whipsaw): <1x quiet · 1-2x mildly
+elevated · 2-3x worth a look · 3-5x real catalyst move · 5-10x strong ·
+10x+ extreme, wide spreads/possible halts — a spotlight on attention, not a
+buy signal.
 
 ## Reliability notes
 
@@ -117,8 +103,8 @@ file is regenerated by `dashboard.yml` on the same cadence.
 
 ## Required repo secrets
 
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `FINNHUB_API_KEY`,
-`FINVIZ_AUTH_TOKEN` — Settings → Secrets and variables → Actions.
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `FINNHUB_API_KEY`, optional
+`SEC_USER_AGENT` (`FINVIZ_AUTH_TOKEN` no longer used) — Settings → Secrets and variables → Actions.
 
 ## Working on this repo (for future Claude sessions)
 
