@@ -98,6 +98,7 @@ ZONE_PRICE_MIN, ZONE_PRICE_MAX = 1.0, 20.0
 ZONE_FLOAT_MAX = 30_000_000
 ZONE_MIN_SCORE = 7          # in-zone tickers alert at a lower bar
 ANY_PRICE_MIN_SCORE = 10    # out-of-zone tickers need a major catalyst
+ANY_PRICE_MAX_CAP = 10e9    # ...and a cap under $10B unless already moving
 MOVING_CHANGE_PCT = 10.0    # 🔥 tag when already moving
 MOVING_RVOL = 3.0
 LISTED_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSE ARCA", "NYSE AMERICAN"}
@@ -466,7 +467,11 @@ def classify(score, snap):
               or (snap.get("premarket_change") or 0) >= MOVING_CHANGE_PCT
               or (snap.get("relative_volume_10d_calc") or 0) >= MOVING_RVOL)
     eff = score + (3 if in_zone and moving else 0)
-    alert = (in_zone and eff >= ZONE_MIN_SCORE) or score >= ANY_PRICE_MIN_SCORE
+    cap = snap.get("market_cap_basic")
+    # Out of zone: a major catalyst only matters if the stock can actually
+    # move on it (inside the $10B cap ceiling) or is already moving.
+    big_ok = score >= ANY_PRICE_MIN_SCORE and (moving or cap is None or cap <= ANY_PRICE_MAX_CAP)
+    alert = (in_zone and eff >= ZONE_MIN_SCORE) or big_ok
     return alert, in_zone, moving, eff
 
 

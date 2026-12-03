@@ -51,7 +51,7 @@ public TradingView scanner endpoint (Finnhub quote fallback).
 
 `classify()`: "in zone" = listed US exchange, price $1-$20, float ≤30M.
 In-zone alerts at score ≥7 (+3 bonus if already moving: change/PM ≥10% or
-RVOL ≥3). Anything else needs score ≥10. OTC is dropped. Headlines with no
+RVOL ≥3). Anything else needs score ≥10 and market cap ≤$10B (or already moving). OTC is dropped. Headlines with no
 ticker keep the original ≥8 rule (legacy feeds only; wire/SEC items need a ticker). Warn-only labels (offerings, reverse
 splits, listing notices) are sent as ⚠️ RISK / DILUTION.
 
