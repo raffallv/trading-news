@@ -341,6 +341,7 @@ SEC_8K_ITEMS = {
 }
 SEC_FORMS = [("8-K", 0, None), ("6-K", 5, "6-K FILED"), ("424B", 7, "OFFERING FILED (warn)")]
 _cik_map = None
+SPAC_NAME = re.compile(r"\b(acquisition|merger|capital)\s+(corp|corporation|company|co)\b|\bspac\b", re.I)
 
 
 def get_cik_ticker_map():
@@ -380,6 +381,8 @@ def parse_sec_atom(content, form, cik_map):
                 pts += p
                 labels.append(label)
         company = re.sub(r"^\S+\s*-\s*", "", title).split("(")[0].strip()
+        if SPAC_NAME.search(company):
+            continue  # blank-check shells: trust/extension filings, not catalysts
         items.append({
             "title": "SEC " + form + ": " + company,
             "link": link_el.get("href") if link_el is not None else "",
@@ -641,10 +644,12 @@ def scan_once():
             # Dry runs evaluate everything so you can see what WOULD alert.
             if (first_run or item["feed"] in new_feeds) and not DRY_RUN:
                 continue
-            s, labels = score_headline(item["title"])
-            if item.get("sec_points"):
-                s += item["sec_points"]
-                labels = item["sec_labels"] + labels
+            if item["feed"] == "SEC":
+                # Score filings on form/item codes only — company names like
+                # "XYZ Acquisition Corp" would otherwise trip the M&A keyword.
+                s, labels = item.get("sec_points", 0), list(item.get("sec_labels", []))
+            else:
+                s, labels = score_headline(item["title"])
             if s <= 0:
                 continue
             tickers = item.get("tickers") or extract_tickers(
