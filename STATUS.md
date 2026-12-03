@@ -1,4 +1,4 @@
-# System status (as of 2026-08-13, ~6:35pm ET)
+# System status (updated 2026-12-02: screens moved from Finviz to TradingView; news scanner adds wires + SEC)
 
 There are two separate systems. They do not share code, credentials, or a
 session — keep them mentally (and operationally) apart.
