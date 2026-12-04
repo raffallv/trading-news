@@ -1,0 +1,92 @@
+name: Trading Session Loop
+
+# Why this exists: GitHub silently drops most "*/5" cron runs (Nov-Dec 2026
+# the 5-min scan/dashboard crons fired only 1-2x a day, at random hours).
+# Instead, many cheap start times below; whichever one GitHub actually runs
+# loops scan + dashboard every 5 min itself for up to ~5h40m, then the next
+# queued run takes over. Runs that start before 4 AM ET wait for the open;
+# runs after 4 PM ET exit at once. A Claude watchdog dispatches this at
+# 4:40 AM ET if nothing has started.
+on:
+  schedule:
+    # 06:00-20:40 UTC covers 1 AM-4 PM ET in both EST and EDT
+    - cron: "*/20 6-20 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log alerts instead of sending (no file/cache writes)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trading-session
+  cancel-in-progress: false
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      - name: Scan + dashboard every 5 min until window close or time budget
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: |
+          set +e
+          # Loop gates on the real ET window itself; run the modes as if
+          # scheduled so in_trading_window() applies normally. (Can't be set
+          # in env: — GitHub ignores overrides of GITHUB_* defaults.)
+          export GITHUB_EVENT_NAME=schedule
+          git config user.name "catalyst-bot"
+          git config user.email "bot@users.noreply.github.com"
+          START=$(date +%s)
+          BUDGET=$((340 * 60))      # leave headroom under the 355-min job cap
+          ANNOUNCED=0
+          FAILS=0
+          while true; do
+            if [ $(( $(date +%s) - START )) -ge $BUDGET ]; then
+              echo "Time budget used — handing off to the next queued run"; break
+            fi
+            python catalyst_news.py window; ws=$?
+            if [ $ws -eq 2 ]; then echo "Window closed — exiting"; break; fi
+            if [ $ws -eq 1 ]; then sleep 60; continue; fi
+
+            CYCLE=$(date +%s)
+            git pull -q --rebase origin main || true
+            if [ $ANNOUNCED -eq 0 ]; then python catalyst_news.py session-start; ANNOUNCED=1; fi
+            python catalyst_news.py session-brief
+            rc=0
+            python catalyst_news.py scan || rc=1
+            python catalyst_news.py dashboard || rc=1
+
+            if [ $rc -ne 0 ]; then FAILS=$((FAILS + 1)); else FAILS=0; fi
+            if [ $FAILS -eq 3 ]; then
+              python catalyst_news.py alert "🚨 <b>SCANNER ERRORS</b> — 3 cycles in a row failed. Check GitHub Actions → Trading Session Loop."
+            fi
+
+            if [ -z "$DRY_RUN" ]; then
+              git add docs/dashboard.html seen_news.json seen_dashboard.json session_state.json 2>/dev/null
+              if ! git diff --cached --quiet; then
+                git commit -q -m "session update [skip ci]"
+                git pull -q --rebase origin main || true
+                git push -q || echo "push failed — will retry next cycle"
+              fi
+            fi
+
+            WAIT=$(( 300 - ($(date +%s) - CYCLE) ))
+            [ $WAIT -gt 0 ] && sleep $WAIT
+          done

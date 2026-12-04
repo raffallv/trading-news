@@ -1,9 +1,8 @@
 name: Momentum Dashboard
 
+# Schedule moved to session.yml (2026-12-04): GitHub was dropping almost all
+# of these */5 cron runs. Manual runs still work.
 on:
-  schedule:
-    # 8-21 UTC covers 4am-4pm ET in EST and EDT; the script trims to the window
-    - cron: "*/5 8-21 * * 1-5"
   workflow_dispatch:
     inputs:
       dry_run:

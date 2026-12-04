@@ -2,7 +2,8 @@ name: Catalyst Brief
 
 on:
   schedule:
-    - cron: "30 9 * * 1-5"
+    # Weekday morning brief is now sent by session.yml (5:30 AM ET) — this
+    # cron was arriving hours late. Sunday pre-week brief stays here.
     - cron: "0 22 * * 0"
   workflow_dispatch: {}
 

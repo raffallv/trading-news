@@ -37,6 +37,9 @@ MIN_BREAKING_SCORE    = 8
 SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_news.json")
 FINVIZ_SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_finviz.json")
 DASHBOARD_SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_dashboard.json")
+SESSION_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_state.json")
+BRIEF_AT_ET = (5, 30)        # session loop sends the morning brief once, at/after this time
+LATE_AFTER_ET = (4, 30)      # first scan of the day after this -> loud "started late" alert
 DASHBOARD_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "dashboard.html")
 
 # Screens now run on TradingView's public scanner (Finviz Elite ended
@@ -933,6 +936,69 @@ def run_dashboard():
         save_seen(seen, DASHBOARD_SEEN_FILE)
 
 
+# ---------------- SESSION LOOP (session.yml) ----------------
+# GitHub drops most */5 cron runs, so session.yml starts one long-running job
+# that loops scan + dashboard every 5 min itself. These helpers are called
+# from that loop's shell script.
+def window_status():
+    """open / before / closed — real ET clock, ignores the manual-run bypass."""
+    t = current_et()
+    if t.weekday() >= 5 or t.hour >= MONITOR_END_HOUR_ET:
+        return "closed"
+    if t.hour < MONITOR_START_HOUR_ET:
+        return "before"
+    return "open"
+
+
+def load_session_state():
+    try:
+        with open(SESSION_STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_session_state(st):
+    if DRY_RUN:
+        return
+    with open(SESSION_STATE_FILE, "w") as f:
+        json.dump(st, f)
+
+
+def session_start():
+    """First scan of the day -> heartbeat; loud warning if it started late."""
+    t = current_et()
+    today = t.strftime("%Y-%m-%d")
+    st = load_session_state()
+    if st.get("date") == today:
+        log.info("Session already announced today (first start %s ET)", st.get("first_start"))
+        return
+    stamp = t.strftime("%I:%M %p ET").lstrip("0")
+    if (t.hour, t.minute) > LATE_AFTER_ET:
+        msg = ("🚨 <b>SCANNER STARTED LATE</b> — first scan today at " + stamp
+               + " (should be 4:00 AM ET). News/momentum alerts before this were missed.\n"
+               "Now running every 5 min until 4:00 PM ET.")
+    else:
+        msg = ("🟢 <b>Scanner live</b> — " + t.strftime("%a %b %d") + ", " + stamp
+               + "\nNews scan + dashboard every 5 min until 4:00 PM ET.\n"
+               "No 🟢 by 4:30 AM ET = scanner is down.")
+    send_telegram(msg)
+    save_session_state({"date": today, "first_start": t.strftime("%H:%M"), "brief_sent": False})
+
+
+def session_brief():
+    """Morning brief once per day, sent by the loop (brief.yml cron was arriving hours late)."""
+    t = current_et()
+    st = load_session_state()
+    if st.get("date") != t.strftime("%Y-%m-%d") or st.get("brief_sent"):
+        return
+    if (t.hour, t.minute) < BRIEF_AT_ET or t.hour >= 12:
+        return
+    st["brief_sent"] = True
+    save_session_state(st)  # mark first so a crash mid-brief can't spam repeats
+    run_brief()
+
+
 def run_monitor():
     while True:
         scan_once()
@@ -980,6 +1046,16 @@ if __name__ == "__main__":
         scan_finviz()
     elif mode == "dashboard":
         run_dashboard()
+    elif mode == "window":
+        status = window_status()
+        print(status)
+        sys.exit({"open": 0, "before": 1}.get(status, 2))
+    elif mode == "session-start":
+        session_start()
+    elif mode == "session-brief":
+        session_brief()
+    elif mode == "alert":
+        sys.exit(0 if send_telegram(" ".join(sys.argv[2:])) else 1)
     elif mode == "test-telegram":
         test_telegram_connectivity()
     elif mode == "test-alerts":
