@@ -9,8 +9,8 @@ Scope: **Telegram alerts and the GitHub Pages dashboard.** Nothing else
 gets touched in this repo without an explicit ask.
 
 - `catalyst_news.py brief` / `scan` — keyword-scored news catalysts (FDA,
-  M&A, earnings, etc.) → Telegram. Runs via `.github/workflows/brief.yml`
-  and `monitor.yml`. Original, primary feature. **Active.**
+  M&A, earnings, etc.) → Telegram. Runs via the `session.yml` loop (weekdays;
+  `brief.yml` keeps Sunday). Original, primary feature. **Active.**
 - `catalyst_news.py finviz` — momentum screen on TradingView data (was the Finviz Elite "Momentum scanner" preset)
   (`FINVIZ_FILTER`) → Telegram. **Disabled by request** — its schedule in
   `finviz_scan.yml` is commented out (Dashboard Match covers this need
@@ -18,8 +18,8 @@ gets touched in this repo without an explicit ask.
   cron block to bring the schedule back.
 - `catalyst_news.py dashboard` — TradingView screen (`DASHBOARD_SCREEN`, cap
   $2M-$10B / price $1-$20 / RVOL>3x / avg vol>300K / float 1M-30M /
-  change>=15%) → writes `docs/dashboard.html` + Telegram alerts. Runs via
-  `dashboard.yml`, every 5 min during premarket/market hours. **Active.**
+  change>=15%) → writes `docs/dashboard.html` + Telegram alerts. Runs via the
+  `session.yml` loop, every 5 min during premarket/market hours. **Active.**
   GitHub Pages is enabled (Settings → Pages → main /docs) and live at
   `https://raffallv.github.io/trading-news/dashboard.html`.
 

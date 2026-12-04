@@ -10,10 +10,10 @@ Tailscale dashboard (different system, different session, not tracked here).
 
 | Mode | What it does | Workflow | Schedule |
 |---|---|---|---|
-| `brief` | Top-10 catalyst digest from news | `brief.yml` | 5:30am ET weekdays + Sun 6pm ET |
-| `scan` | Keyword-scored breaking news (FDA, M&A, earnings, offerings, etc.) from Finnhub/Yahoo + press wires + SEC EDGAR, enriched with TradingView price/float/RVOL | `monitor.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
+| `brief` | Top-10 catalyst digest from news | `session.yml` (weekdays) / `brief.yml` (Sun) | 5:30am ET weekdays (via session loop) + Sun 6pm ET |
+| `scan` | Keyword-scored breaking news (FDA, M&A, earnings, offerings, etc.) from Finnhub/Yahoo + press wires + SEC EDGAR, enriched with TradingView price/float/RVOL | `session.yml` (`monitor.yml` = manual only) | every 5 min, 4am-4pm ET, Mon-Fri, via session loop |
 | `finviz` | Momentum screen (`MOMENTUM_SCREEN`, TradingView data; mode name kept) | `finviz_scan.yml` | **disabled** (schedule commented out by request — Dashboard Match covers this) |
-| `dashboard` | TradingView screen (`DASHBOARD_SCREEN`) → `docs/dashboard.html` + Telegram | `dashboard.yml` | every 5 min, 4am-4pm ET, Mon-Fri |
+| `dashboard` | TradingView screen (`DASHBOARD_SCREEN`) → `docs/dashboard.html` + Telegram | `session.yml` (`dashboard.yml` = manual only) | every 5 min, 4am-4pm ET, Mon-Fri, via session loop |
 | `test-telegram` | Single connectivity ping, logs OK/FAILED + latency | `test_telegram.yml` | manual only |
 | `test-alerts` | 2 clearly-fake alerts in real format, no Finviz call, no seen-cache writes | `test_fake_alerts.yml` | manual only |
 
@@ -22,6 +22,21 @@ Tailscale dashboard (different system, different session, not tracked here).
 **Manual (`workflow_dispatch`) runs bypass the trading-hours window** —
 `in_trading_window()` checks `GITHUB_EVENT_NAME`. Scheduled/cron runs still
 only execute 4am-4pm ET weekdays.
+
+## Session loop (`session.yml`) — why there's no */5 cron anymore
+
+GitHub silently dropped almost all `*/5` cron runs (Nov-Dec 2026: 1-2 runs a
+day at random hours, every one "success", so nothing alerted). `session.yml`
+has a `*/20 6-20 * * 1-5` UTC cron; whichever run GitHub actually starts
+loops scan + dashboard (+ the 5:30 ET brief, once) every 5 min for up to
+~5h40m, committing caches/dashboard each cycle, then the next queued run
+takes over (concurrency group `trading-session`). Early starts wait for 4am
+ET; starts after 4pm ET exit. Helper modes: `window` (exit 0 open / 1 before
+/ 2 closed), `session-start`, `session-brief`, `alert <msg>`.
+State in `session_state.json`. Telegram signals: 🟢 Scanner live (first
+scan of the day), 🚨 STARTED LATE (first scan after 4:30 ET), 🚨 SCANNER
+ERRORS (3 failed cycles in a row). A Claude scheduled task ("Scanner
+watchdog", 4:40 AM ET weekdays) dispatches `session.yml` if no run started.
 
 ## Screens — TradingView, not Finviz
 

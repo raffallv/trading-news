@@ -1,10 +1,8 @@
 name: Breaking News Scan
 
+# Schedule moved to session.yml (2026-12-04): GitHub was dropping almost all
+# of these */5 cron runs. Manual runs still work.
 on:
-  schedule:
-    # Every 5 min. 8-21 UTC covers 4am-4pm ET in both EST and EDT;
-    # in_trading_window() trims to the exact window in New York time.
-    - cron: "*/5 8-21 * * 1-5"
   workflow_dispatch:
     inputs:
       dry_run:
